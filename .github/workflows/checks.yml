@@ -37,12 +37,9 @@ name: Checks
 # The run's name says what it is and what started it: "Checks · <ref> · <tier> · <reason>", the
 # reason one of push, merge, nightly, release gate, by hand (no tier: "Checks · <ref> · by hand").
 #
-# Started by themselves: watch.yml here looks at the code repository's branches every minute and
-# starts `fast · push` for a branch that moved and `fast · merge` for main, whose plan starts
-# `devices · merge` beside it when the merge needs it; once a day, at 02:23 UTC, it starts the
-# nightly run (`reason: nightly`, which is always Everything on main's newest commit). There is
-# no schedule here: GitHub runs schedules hours late in this repository.
-# By hand: the admin page's Checks, or Actions → Checks → Run workflow.
+# Started by hand only: the admin page's Checks, or Actions → Checks → Run workflow. (watch.yml,
+# which started them by itself from an always-running loop, was removed on 14 Dec 2026: GitHub
+# restricted the account, and a loop like that is not what Actions is for.)
 # A push's run is cancelled by the run of the next push to the same branch; other runs finish.
 #
 # Already tested: a test that passes leaves a small cache entry here, named after the content of
@@ -546,8 +543,7 @@ jobs:
           token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
       # The built app is kept by the app's code: a run that changes none of it (the e2e check's
-      # own scripts, say) reuses it and skips the long build. The Mac session (mac-session.yml,
-      # .github/mac/build.sh) builds the same app under the same key: change them together.
+      # own scripts, say) reuses it and skips the long build.
       - name: Reuse a built iPhone app
         id: ios-app
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
