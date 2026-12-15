@@ -5,8 +5,10 @@ name: Release
 # this file is .github/releases-repo/release.yml in the code repository, copied here by
 # releases-sync.yml there: edit it there, not here.
 #
-# Start it with the tag of a commit in the code repository (v1.2.0 or v1.2.0-rc.1): pushing the
-# tag there starts it (release-agent.yml), or Actions → Release → Run workflow here. The
+# Start it from the admin page's Releases, which tags main and starts this run. For a tag
+# already in the code repository (v1.2.0 or v1.2.0-rc.1), use Actions → Release → Run
+# workflow here, or `gh workflow run release.yml -R pocketgpu/pocketgpu-releases -f tag=v1.2.0`
+# from a terminal. A tag pushed by hand starts nothing. The
 # binaries take their version from the tag. Needs, in this repository's settings:
 #   secrets   SOURCE_TOKEN          fine-grained token, Contents: read on pocketgpu/pocketgpu
 #             MINISIGN_SECRET_KEY   the contents of the minisign secret key
@@ -20,7 +22,7 @@ name: Release
 # error's headlines but never the lines of code a compiler quotes.
 # No job here restores a cache: Checks runs every branch's code in this repository and could
 # leave a poisoned entry, and these jobs build what users install. Every build starts clean.
-run-name: Release ${{ inputs.tag || github.event.client_payload.tag }}
+run-name: Release ${{ inputs.tag }}
 
 on:
   workflow_dispatch:
@@ -32,19 +34,17 @@ on:
         description: What changed; goes at the top of the GitHub release (the admin page drafts it)
         required: false
         default: ''
-  repository_dispatch:
-    types: [release]
 
 permissions:
   contents: read
 
 # One run per tag; a second start waits rather than publishing twice.
 concurrency:
-  group: release-${{ inputs.tag || github.event.client_payload.tag }}
+  group: release-${{ inputs.tag }}
 
 env:
   CARGO_TERM_COLOR: always
-  TAG: ${{ inputs.tag || github.event.client_payload.tag }}
+  TAG: ${{ inputs.tag }}
   PGPU_DEFAULT_RELAYS: ${{ vars.PGPU_DEFAULT_RELAYS }}
   PGPU_PUSH_URL: ${{ vars.PGPU_PUSH_URL }}
 

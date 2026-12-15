@@ -12,9 +12,9 @@ name: Android
 # The bundle goes to Google Play and nowhere else: it waits between the build and the upload as
 # a run artifact for a day at most, and is deleted once uploaded (job `forget`).
 # Before beta and production, the app is also opened in an emulator alongside the build (job
-# `check`, the same check CI runs: .github/android/ in the code repository), so a crash shows
-# up as a failed job on the run — but the upload no longer waits for it or depends on its
-# result; check the run (or the admin Checks page) yourself before trusting a release.
+# `check`: .github/android/ in the code repository), so a crash shows up as a failed job on
+# the run — but the upload no longer waits for it or depends on its result; check the run (its
+# page under admin → Releases) yourself before trusting a release.
 # Needs, in this repository's settings:
 #   secrets   SOURCE_TOKEN                fine-grained token, Contents: read on pocketgpu/pocketgpu
 #             ANDROID_KEYSTORE_BASE64     the upload keystore (.jks), base64-encoded
