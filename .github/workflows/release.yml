@@ -18,13 +18,20 @@ name: Release
 #   optional  R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (secrets) and R2_BUCKET
 #             (variable): the downloads site, dl.pocketgpu.app (job `downloads`, which runs
 #             downloads.yml); without them releases are on GitHub only
+#             BUILD_ON_MAC (variable): with `agent` in it, the macOS agent builds on the
+#             owner's Mac (below)
 # When it ends, the owner hears how it went on their phone and by email (job `tell`,
 # .github/owner-alert.sh, with the secret PUSH_CHECKS_TOKEN that Checks uses; optional).
 # Run logs are public: nothing here may print a secret or the source. The desktop app is private
 # code, so its builds run through .github/quiet.sh (PGPU_QUIET), which prints pass or fail and an
 # error's headlines but never the lines of code a compiler quotes.
 # No job here restores a cache: Checks runs every branch's code in this repository and could
-# leave a poisoned entry, and these jobs build what users install. Every build starts clean.
+# leave a poisoned entry, and these jobs build what users install. Every build starts clean: on
+# GitHub's machines each job gets a new machine. The macOS agent can build on the owner's Mac
+# instead (deploy/mac-runner/ in the code repository), which keeps its state between jobs, so
+# there the job gets a crate cache of its own that the runner deletes afterwards, and the
+# runner's hooks take only runs of this one, iphone.yml, android.yml and mac-check.yml started
+# by hand on main (never Checks), and clean up before and after every job.
 run-name: Release ${{ inputs.tag }}
 
 on:
@@ -140,11 +147,27 @@ jobs:
 
   # The macOS agent for Apple silicon (F26). Not notarized yet: `curl` doesn't mark downloads
   # as quarantined, so the install script's binary runs; the linker signs it ad hoc.
+  # On the owner's Mac when BUILD_ON_MAC has `agent`, otherwise on GitHub's: deleting the
+  # variable sends it back. The timeout frees the Mac if something there waits on a dialog.
   macos:
     name: Build macOS aarch64
     needs: version
-    runs-on: macos-latest
+    runs-on: ${{ fromJSON(contains(vars.BUILD_ON_MAC, 'agent') && '["self-hosted","pgpu-mac"]' || '["macos-latest"]') }}
+    timeout-minutes: 30
     steps:
+      # On the Mac: git, cc and the macOS SDK from the Command Line Tools, not from the system's
+      # default there, Xcode, which waits on its license and first launch after every update;
+      # and a crate cache of this job's own in the runner's temp folder, emptied after the job,
+      # so a shipped binary never builds from crate sources an earlier job could have changed.
+      # First, as the checkout runs git; rust-toolchain keeps a CARGO_HOME that is already set.
+      - name: Command Line Tools and a crate cache on the Mac
+        if: runner.environment == 'self-hosted'
+        run: |
+          clt=/Library/Developer/CommandLineTools
+          [ -x "$clt/usr/bin/clang" ] ||
+            { echo "::error::The Mac has no Command Line Tools: install them there (xcode-select --install)"; exit 1; }
+          echo "DEVELOPER_DIR=$clt" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$RUNNER_TEMP/cargo" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: pocketgpu/pocketgpu

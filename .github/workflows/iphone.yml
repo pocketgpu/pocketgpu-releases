@@ -25,7 +25,8 @@ name: iPhone
 #             APPSTORE_API_ISSUER_ID   Team Keys: a key with the App Manager role (or Admin)
 #             APPSTORE_API_KEY         the key's .p8 text
 #             APPLE_TEAM_ID
-#   variables PGPU_DEFAULT_RELAYS, PGPU_PUSH_URL
+#   variables PGPU_DEFAULT_RELAYS, PGPU_PUSH_URL; optional BUILD_ON_MAC: with `iphone` in it,
+#             the build runs on the owner's Mac (job `build`)
 # When it ends, the owner hears how it went on their phone and by email (job `tell`,
 # .github/owner-alert.sh, with the secret PUSH_CHECKS_TOKEN that Checks uses; optional).
 # Run logs are public: nothing here may print a secret, the source, or the certificate's name
@@ -70,9 +71,14 @@ env:
   CI: 'true'
 
 jobs:
+  # On the owner's Mac when BUILD_ON_MAC has `iphone`, otherwise on GitHub's: deleting the
+  # variable sends it back. The Mac keeps its toolchains between jobs; its runner takes only runs
+  # of release.yml, this one, android.yml and mac-check.yml started by hand on main (never
+  # Checks), and cleans up before and after every job (deploy/mac-runner/ in the code
+  # repository). The upload stays on GitHub's machines.
   build:
     name: Build
-    runs-on: macos-26
+    runs-on: ${{ fromJSON(contains(vars.BUILD_ON_MAC, 'iphone') && '["self-hosted","pgpu-mac"]' || '["macos-26"]') }}
     timeout-minutes: 90
     permissions:
       # The draft release `ios-signing` that keeps the signing certificate (asc.mjs).
@@ -84,6 +90,27 @@ jobs:
     env:
       APPLE_DEVELOPMENT_TEAM: ${{ secrets.APPLE_TEAM_ID }}
     steps:
+      # On the Mac each job names its developer folder rather than rely on the system's default:
+      # this one Xcode, the agent and Android builds the Command Line Tools. Temp files (quiet.sh's
+      # full logs) go where the runner empties them after the job. A pending first launch opens a
+      # password dialog nobody there can answer, so it fails at once instead of hanging. `or die`:
+      # a plain exec that can't start the tool would end perl with 0.
+      - name: Xcode and tools on the Mac
+        if: runner.environment == 'self-hosted'
+        run: |
+          xcode=/Applications/Xcode.app/Contents/Developer
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "DEVELOPER_DIR=$xcode" >> "$GITHUB_ENV"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+          DEVELOPER_DIR=$xcode perl -e 'alarm shift; exec @ARGV or die "cannot run $ARGV[0]: $!\n"' \
+            120 xcodebuild -checkFirstLaunchStatus ||
+            { echo "::error::Xcode on the Mac needs its first launch"; exit 1; }
+          # The tools `tauri ios init` looks for; on the Mac it can't install them.
+          missing=""
+          for t in xcodegen idevicesyslog pod; do
+            command -v "$t" > /dev/null || missing="$missing $t"
+          done
+          [ -z "$missing" ] || { echo "::error::Missing on the Mac:$missing"; exit 1; }
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: pocketgpu/pocketgpu
@@ -168,26 +195,36 @@ jobs:
             -out "$dir/identity.p12" -passout env:P12_PW
           kc="$RUNNER_TEMP/release.keychain-db"
           security create-keychain -p "$pw" "$kc"
-          security set-keychain-settings -lut 21600 "$kc"
+          # Locks after six hours unused, not when the Mac sleeps (the owner's Mac may build this).
+          security set-keychain-settings -ut 21600 "$kc"
           security unlock-keychain -p "$pw" "$kc"
           security import "$dir/identity.p12" -k "$kc" -P "$pw" -x -T /usr/bin/codesign > /dev/null
           # Apple's intermediate for distribution certificates, in case the image lacks it.
           curl -fsSL -o "$dir/wwdr.cer" https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer &&
             security import "$dir/wwdr.cer" -k "$kc" > /dev/null || true
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" > /dev/null
+          # This run's keychain first, then the listed ones that still exist: on the owner's Mac a
+          # run that was stopped leaves its deleted keychain in the list. ${a[@]+...} because the
+          # Mac's bash 3.2 calls an empty array unbound under set -u.
           others=()
-          while IFS= read -r k; do others+=("$k"); done < <(security list-keychains -d user | tr -d '"' | sed 's/^ *//')
-          security list-keychains -d user -s "$kc" "${others[@]}"
+          while IFS= read -r k; do
+            if [ -e "$k" ]; then others+=("$k"); fi
+          done < <(security list-keychains -d user | tr -d '"' | sed 's/^ *//')
+          security list-keychains -d user -s "$kc" ${others[@]+"${others[@]}"}
           # The identity's name holds the developer's legal name: count it, don't print it.
           n=$(security find-identity -v -p codesigning "$kc" | grep -c 'Apple Distribution' || true)
           [ "$n" -ge 1 ] || { echo "::error::the distribution identity isn't in the keychain"; exit 1; }
           # The whole folder, not only the key and the .p12: nothing in it is needed again.
           rm -rf "$dir"
           echo "KEYCHAIN=$kc" >> "$GITHUB_ENV"
+      # llvm-tools: with Xcode 27, swift-rs links the Swift plugins with rustup's llvm-objcopy.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: aarch64-apple-ios
+          components: llvm-tools
+      # The Mac's build user can't install with Homebrew; its xcodegen is checked above.
       - run: brew install xcodegen
+        if: runner.environment == 'github-hosted'
       # No install scripts: none of the app's packages needs one to build.
       - name: Install UI and Tauri CLI
         run: bash ../.github/quiet.sh npm ci --ignore-scripts

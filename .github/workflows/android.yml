@@ -23,7 +23,8 @@ name: Android
 #             GOOGLE_SERVICES_JSON        google-services.json from Firebase (push)
 #             PLAY_SERVICE_ACCOUNT_JSON   a Google Cloud service account key with release access
 #                                         to the app in Play Console (Users and permissions)
-#   variables ANDROID_KEY_ALIAS (default: upload), PGPU_DEFAULT_RELAYS, PGPU_PUSH_URL
+#   variables ANDROID_KEY_ALIAS (default: upload), PGPU_DEFAULT_RELAYS, PGPU_PUSH_URL; optional
+#             BUILD_ON_MAC: with `android` in it, the bundle builds on the owner's Mac
 # When it ends, the owner hears how it went on their phone and by email (job `tell`,
 # .github/owner-alert.sh, with the secret PUSH_CHECKS_TOKEN that Checks uses; optional).
 # Run logs are public: nothing here may print a secret or the source, so the builds run through
@@ -97,11 +98,30 @@ jobs:
           exit 1
       - uses: ./.github/android
 
+  # On the owner's Mac when BUILD_ON_MAC has `android`, otherwise on GitHub's: deleting the
+  # variable sends it back. The Mac keeps its toolchains between jobs; its runner takes only runs
+  # of release.yml, iphone.yml, this one and mac-check.yml started by hand on main (never
+  # Checks), and cleans up before and after every job (deploy/mac-runner/ in the code
+  # repository). Signing and the upload stay on GitHub's machines.
   bundle:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(contains(vars.BUILD_ON_MAC, 'android') && '["self-hosted","pgpu-mac"]' || '["ubuntu-latest"]') }}
+    timeout-minutes: 60
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
+      # On the Mac: temp files (quiet.sh's full logs) go where the runner empties them after the
+      # job, and git, python3 and the cc that links build scripts come from the Command Line
+      # Tools, not from the system's default there, Xcode, which waits on its license and first
+      # launch after every update. First, as the checkout runs git.
+      - name: Temp and developer folders on the Mac
+        if: runner.environment == 'self-hosted'
+        run: |
+          clt=/Library/Developer/CommandLineTools
+          [ -x "$clt/usr/bin/clang" ] ||
+            { echo "::error::The Mac has no Command Line Tools: install them there (xcode-select --install)"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/tmp"
+          echo "TMPDIR=$RUNNER_TEMP/tmp" >> "$GITHUB_ENV"
+          echo "DEVELOPER_DIR=$clt" >> "$GITHUB_ENV"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: pocketgpu/pocketgpu
@@ -128,14 +148,30 @@ jobs:
           echo "Building app version $v from $REF"
           echo "APP_VERSION=$v" >> "$GITHUB_ENV"
           echo "version=$v" >> "$GITHUB_OUTPUT"
+      # The Mac has none of what GitHub's image brings for Android: the JDK goes into the
+      # runner's tool cache and the SDK and NDK into the build user's ~/.android/sdk, where later
+      # runs find them; the NDK path is set the way GitHub's image sets it.
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: runner.environment == 'self-hosted'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
+        if: runner.environment == 'self-hosted'
+        with:
+          packages: platform-tools platforms;android-37.0 platforms;android-36 build-tools;36.0.0 ndk;29.0.14206865
+      - name: The NDK on the Mac
+        if: runner.environment == 'self-hosted'
+        run: echo "ANDROID_NDK_LATEST_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
       # No install scripts: none of the app's packages needs one to build.
       - name: Install UI and Tauri CLI
         run: bash .github/quiet.sh npm ci --prefix app --ignore-scripts
       # The runner has the Android SDK and NDK; the Android project is generated, not committed.
+      # An empty NDK_HOME would stop the Tauri CLI with a vague "Android NDK invalid".
       - name: Generate the Android project
         working-directory: app
         run: |
-          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export NDK_HOME="${ANDROID_NDK_LATEST_HOME:?is not set on this runner}"
           bash ../.github/quiet.sh npx tauri android init --ci
           cp -r src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/
       # Firebase on top of the template; each edit fails loudly if the template moved.
@@ -164,10 +200,13 @@ jobs:
           app.write_text(app.read_text() + '\napply(plugin = "com.google.gms.google-services")\n')
           PY
       # Unsigned: the upload key signs it in the next job, which runs none of this build's code.
+      # No Gradle daemon: on the Mac it would stay running after the job.
       - name: Build the bundle
         working-directory: app
+        env:
+          GRADLE_OPTS: -Dorg.gradle.daemon=false
         run: |
-          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          export NDK_HOME="${ANDROID_NDK_LATEST_HOME:?is not set on this runner}"
           # ARM only: practically every Android phone. The x86 builds are for emulators and a few
           # Chromebooks, and would double the Rust build time.
           bash ../.github/quiet.sh npx tauri android build --aab --ci --target aarch64 --target armv7
@@ -182,6 +221,11 @@ jobs:
           path: ${{ env.AAB }}
           if-no-files-found: error
           retention-days: 1
+      # The Mac keeps the workspace until the next checkout: the Firebase file (in gen/) and the
+      # build's output go now.
+      - name: Clean up on the Mac
+        if: always() && runner.environment == 'self-hosted'
+        run: rm -rf app/src-tauri/gen app/node_modules app/build app/.svelte-kit target
 
   # Signs the bundle with the upload key and sends it to Google Play, in a job of its own: it
   # checks out no code and runs nothing the build ran, so nothing a dependency left behind
