@@ -15,6 +15,9 @@ name: Release
 #             MINISIGN_PASSWORD
 #   variables PGPU_DEFAULT_RELAYS, PGPU_PUSH_URL (our servers, built into the binaries;
 #             empty: n0's public relays and the default push address)
+#   optional  R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY (secrets) and R2_BUCKET
+#             (variable): the downloads site, dl.pocketgpu.app (job `downloads`, which runs
+#             downloads.yml); without them releases are on GitHub only
 # When it ends, the owner hears how it went on their phone and by email (job `tell`,
 # .github/owner-alert.sh, with the secret PUSH_CHECKS_TOKEN that Checks uses; optional).
 # Run logs are public: nothing here may print a secret or the source. The desktop app is private
@@ -51,11 +54,16 @@ env:
 jobs:
   version:
     runs-on: ubuntu-latest
+    # The checked tag, for `downloads` (a reusable workflow's `with:` can't read env).
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
       - name: The tag is a version
+        id: tag
         run: |
           [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] ||
             { echo "tag $TAG is not like v1.2.3 or v1.2.3-rc.1"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
   build:
     needs: version
@@ -379,6 +387,23 @@ jobs:
               --title "PocketGPU $TAG" --notes-file notes.md $pre "${files[@]}"
           fi
 
+  # The downloads site, dl.pocketgpu.app, which installs and updates try before GitHub:
+  # downloads.yml copies the release there once it is published here. A failed copy fails only
+  # that job (the owner hears), never the release or the image, and Run again repeats it.
+  downloads:
+    name: Downloads site
+    needs: [version, release]
+    if: ${{ !cancelled() && needs.release.result == 'success' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/downloads.yml
+    with:
+      tag: ${{ needs.version.outputs.tag }}
+    secrets:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
   # Only once the release is published: `latest` and the version's tags never point at a build
   # the owner was told wasn't published. needs.release alone, as `release` runs past a failed
   # macos and the skipped client, which would otherwise skip this too.
@@ -449,7 +474,7 @@ jobs:
   # and a cancelled run tells nothing.
   tell:
     name: Tell the owner
-    needs: [version, build, windows, macos, client, release, docker]
+    needs: [version, build, windows, macos, client, release, docker, downloads]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

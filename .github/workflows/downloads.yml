@@ -1,0 +1,173 @@
+name: Downloads site
+
+# Copies a published agent release to the downloads site, dl.pocketgpu.app: a public Cloudflare
+# R2 bucket on our own address, which installs, `pgpu update` and updates from the phone try
+# before GitHub. The source of this file is .github/releases-repo/downloads.yml in the code
+# repository, copied here by releases-sync.yml there: edit it there, not here.
+#
+# release.yml runs it once each release is published here. Actions → Downloads site → Run
+# workflow copies one release by hand: the newest, right after the bucket is set up, or one
+# whose copy failed or was cancelled. Every file of the release goes to <tag>/ (the checksums
+# and their signature last), then `latest` gets the tag: for a normal release only, only when
+# GitHub calls it Latest too, and never back to an older tag.
+# Needs, in this repository's settings, R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY
+# (secrets) and R2_BUCKET (variable). Without them it only says so, unless the site still names
+# a release that nothing would keep up to date. With them a failed copy fails this job (in a
+# release the owner hears), never the release or the image. Only the runner's own aws and gh:
+# no outside action sees the key.
+run-name: Downloads site ${{ inputs.tag }}
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      R2_ACCOUNT_ID:
+        required: false
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: A published release's tag, like v1.2.49
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  copy:
+    name: Copy
+    runs-on: ubuntu-latest
+    # A stuck upload must not hold the next release's copy for hours.
+    timeout-minutes: 15
+    # One at a time, whatever the tag: two runs can't both read `latest` before either writes.
+    # GitHub keeps only one waiting, so a third start cancels the waiting one: copy that tag
+    # again with Run workflow.
+    concurrency:
+      group: downloads-site
+    env:
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      BUCKET: ${{ vars.R2_BUCKET }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      AWS_ENDPOINT_URL: https://${{ secrets.R2_ACCOUNT_ID }}.r2.cloudflarestorage.com
+      AWS_DEFAULT_REGION: auto
+      # Newer aws adds checksums of its own to uploads, which stores other than S3 don't all
+      # take: only where required, so each file goes up as it is.
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+    steps:
+      - name: The tag is a version
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] ||
+            { echo "tag $TAG is not like v1.2.3 or v1.2.3-rc.1"; exit 1; }
+      - name: R2 settings
+        id: r2
+        env:
+          HAS_ACCOUNT: ${{ secrets.R2_ACCOUNT_ID != '' && 'yes' || '' }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${HAS_ACCOUNT:-}" ] || missing+=(R2_ACCOUNT_ID)
+          [ -n "${AWS_ACCESS_KEY_ID:-}" ] || missing+=(R2_ACCESS_KEY_ID)
+          [ -n "${AWS_SECRET_ACCESS_KEY:-}" ] || missing+=(R2_SECRET_ACCESS_KEY)
+          [ -n "${BUCKET:-}" ] || missing+=(R2_BUCKET)
+          case ${#missing[@]} in
+            0) echo "on=yes" >> "$GITHUB_OUTPUT" ;;
+            4) # Nothing keeps the site up to date then, so it must not still name a release:
+               # installs and updates would stay on that one and never use GitHub.
+               live=$(curl -fs --max-time 20 https://dl.pocketgpu.app/latest || true)
+               live=${live//[[:space:]]/}
+               if [[ $live =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                 echo "::error title=Downloads site::No R2 settings, but dl.pocketgpu.app/latest still says $live: put them back, or delete latest in the bucket."
+                 exit 1
+               fi
+               echo "::notice title=Downloads site skipped::No R2 settings here: $TAG is on GitHub Releases only." ;;
+            *) echo "::error title=Downloads site::The four R2 settings go together (R2_BUCKET is a variable, the rest secrets); missing: ${missing[*]}. Nothing copied."
+               exit 1 ;;
+          esac
+      - name: The release's files
+        if: steps.r2.outputs.on == 'yes'
+        run: |
+          set -euo pipefail
+          # What the release holds on GitHub, files left by an earlier attempt included,
+          # checked against its own checksums before any of it goes up.
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir files
+          cd files
+          sha256sum -c SHA256SUMS
+      - name: Copy to dl.pocketgpu.app
+        if: steps.r2.outputs.on == 'yes'
+        working-directory: files
+        run: |
+          set -euo pipefail
+          # A file, its type and how many seconds it may be kept. Cloudflare keeps only the
+          # archives: after a rebuild an old one fails the new checksums, and clients take
+          # GitHub's. Never a Content-Encoding: clients would unpack the archive on the way.
+          put() {
+            aws s3 cp --only-show-errors "$1" "s3://$BUCKET/$TAG/$1" \
+              --content-type "$2" --cache-control "public, max-age=$3"
+          }
+          for f in *; do
+            case "$f" in
+              SHA256SUMS*) ;; # last, below: once they are there, so is every file they list
+              *.tar.gz) put "$f" application/gzip 3600 ;;
+              *.json) put "$f" application/json 300 ;;
+              *) put "$f" application/octet-stream 300 ;;
+            esac
+          done
+          put SHA256SUMS.minisig 'text/plain; charset=utf-8' 300
+          put SHA256SUMS 'text/plain; charset=utf-8' 300
+          echo "::notice title=Downloads site::Every file of $TAG is at https://dl.pocketgpu.app/$TAG/"
+      # Last, once every file is there: what installs and updates take as the newest release.
+      - name: Move latest
+        if: steps.r2.outputs.on == 'yes'
+        run: |
+          set -euo pipefail
+          re='^v([0-9]+)\.([0-9]+)\.([0-9]+)$'
+          if ! [[ $TAG =~ $re ]]; then
+            echo "::notice title=latest unchanged::$TAG is a pre-release."
+            exit 0
+          fi
+          new=("${BASH_REMATCH[@]:1}")
+          on_github=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [ "$on_github" != "$TAG" ]; then
+            echo "::notice title=latest unchanged::GitHub's Latest is $on_github, not $TAG."
+            exit 0
+          fi
+          # What it holds now. None yet is fine; any other error leaves it as it is.
+          if aws s3api get-object --bucket "$BUCKET" --key latest "$RUNNER_TEMP/now" \
+            > /dev/null 2> "$RUNNER_TEMP/err"; then
+            now=$(< "$RUNNER_TEMP/now")
+            now=${now//[[:space:]]/}
+          elif grep -qE 'NoSuchKey|\(404\)' "$RUNNER_TEMP/err"; then
+            now=
+          else
+            cat "$RUNNER_TEMP/err"
+            echo "::error title=Downloads site::Couldn't read latest, so it stays as it is."
+            exit 1
+          fi
+          if [ "$now" = "$TAG" ]; then
+            echo "::notice title=Downloads site::latest is $TAG already."
+            exit 0
+          fi
+          # Never back to an older tag: the three numbers compared in bash, not with sort -V.
+          if [[ $now =~ $re ]]; then
+            old=("${BASH_REMATCH[@]:1}")
+            for i in 0 1 2; do
+              if (( 10#${new[i]} > 10#${old[i]} )); then break; fi
+              if (( 10#${new[i]} < 10#${old[i]} )); then
+                echo "::notice title=latest unchanged::It holds $now, which is newer than $TAG."
+                exit 0
+              fi
+            done
+          fi
+          printf '%s\n' "$TAG" > "$RUNNER_TEMP/latest"
+          aws s3 cp --only-show-errors "$RUNNER_TEMP/latest" "s3://$BUCKET/latest" \
+            --content-type 'text/plain; charset=utf-8' --cache-control 'public, max-age=60'
+          echo "::notice title=Downloads site::latest is $TAG now (it was ${now:-not there})."
