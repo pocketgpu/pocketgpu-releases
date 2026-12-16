@@ -28,10 +28,10 @@ name: Release
 # No job here restores a cache: Checks runs every branch's code in this repository and could
 # leave a poisoned entry, and these jobs build what users install. Every build starts clean: on
 # GitHub's machines each job gets a new machine. The macOS agent can build on the owner's Mac
-# instead (deploy/mac-runner/ in the code repository), which keeps its state between jobs, so
-# there the job gets a crate cache of its own that the runner deletes afterwards, and the
-# runner's hooks take only runs of this one, iphone.yml, android.yml and mac-check.yml started
-# by hand on main (never Checks), and clean up before and after every job.
+# instead (deploy/mac-runner/ in the code repository), whose runner takes only runs of this one,
+# android.yml and mac-check.yml started by hand on main (never Checks), and whose hooks delete
+# everything a job left, its tools included, before and after every job: there too each job
+# downloads its tools and starts clean.
 run-name: Release ${{ inputs.tag }}
 
 on:
@@ -157,8 +157,8 @@ jobs:
     steps:
       # On the Mac: git, cc and the macOS SDK from the Command Line Tools, not from the system's
       # default there, Xcode, which waits on its license and first launch after every update;
-      # and a crate cache of this job's own in the runner's temp folder, emptied after the job,
-      # so a shipped binary never builds from crate sources an earlier job could have changed.
+      # and a crate cache of this job's own in the runner's temp folder, emptied after the job
+      # (the hooks also empty pgbuild's home before every job, Rust included).
       # First, as the checkout runs git; rust-toolchain keeps a CARGO_HOME that is already set.
       - name: Command Line Tools and a crate cache on the Mac
         if: runner.environment == 'self-hosted'

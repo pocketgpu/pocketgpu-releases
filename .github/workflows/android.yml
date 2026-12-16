@@ -99,10 +99,11 @@ jobs:
       - uses: ./.github/android
 
   # On the owner's Mac when BUILD_ON_MAC has `android`, otherwise on GitHub's: deleting the
-  # variable sends it back. The Mac keeps its toolchains between jobs; its runner takes only runs
-  # of release.yml, iphone.yml, this one and mac-check.yml started by hand on main (never
-  # Checks), and cleans up before and after every job (deploy/mac-runner/ in the code
-  # repository). Signing and the upload stay on GitHub's machines.
+  # variable sends it back. Its runner takes only runs of release.yml, this one and mac-check.yml
+  # started by hand on main (never Checks), and its hooks delete everything a job left, its
+  # tools included, before and after every job (deploy/mac-runner/ in the code repository), so
+  # each job there downloads Rust, Node, Java and the Android SDK again. Signing and the upload
+  # stay on GitHub's machines.
   bundle:
     runs-on: ${{ fromJSON(contains(vars.BUILD_ON_MAC, 'android') && '["self-hosted","pgpu-mac"]' || '["ubuntu-latest"]') }}
     timeout-minutes: 60
@@ -149,8 +150,8 @@ jobs:
           echo "APP_VERSION=$v" >> "$GITHUB_ENV"
           echo "version=$v" >> "$GITHUB_OUTPUT"
       # The Mac has none of what GitHub's image brings for Android: the JDK goes into the
-      # runner's tool cache and the SDK and NDK into the build user's ~/.android/sdk, where later
-      # runs find them; the NDK path is set the way GitHub's image sets it.
+      # runner's tool cache and the SDK and NDK into the build user's home, both emptied after
+      # the job; the NDK path is set the way GitHub's image sets it.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: runner.environment == 'self-hosted'
         with:

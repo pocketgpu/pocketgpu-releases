@@ -2,16 +2,14 @@ name: Mac runner check
 
 # Checks that the owner's Mac, the self-hosted runner pgpu-mac (user pgbuild; deploy/mac-runner/
 # in the code repository), can take the builds the variable BUILD_ON_MAC sends it: the tools on
-# its PATH, Xcode's first launch, signing with no screen, the storyboard compile that needs the
-# iOS simulator, and with `build` on, the macOS agent from main. It always runs on the Mac, since
-# that is what it checks. The source of this file is .github/releases-repo/mac-check.yml in the
+# its PATH, that the job started clean (nothing an earlier job left, its tools included), and with
+# `build` on, the macOS agent from main. It always runs on the Mac, since that is what it checks. The source of this file is .github/releases-repo/mac-check.yml in the
 # code repository, copied here by releases-sync.yml there: edit it there, not here.
 #
 # Start it from Actions → Mac runner check → Run workflow, or from a terminal with
 # `gh workflow run mac-check.yml -R pocketgpu/pocketgpu-releases -f build=true`. A failed check
 # says what to fix on the Mac, and the run's summary has a table of every check.
-# Nothing real is signed: the signing check makes a throwaway certificate in a keychain of its
-# own and deletes both. With `build` on it needs the secret SOURCE_TOKEN, as release.yml does.
+# With `build` on it needs the secret SOURCE_TOKEN, as release.yml does.
 # Run logs are public: nothing here prints the Mac's name, a person's name or a secret.
 
 on:
@@ -35,7 +33,7 @@ jobs:
     runs-on: [self-hosted, pgpu-mac]
     timeout-minutes: 30
     # The developer folder the agent and Android builds name for themselves on the Mac (the
-    # system's default there is Xcode); the Xcode and Storyboard steps name Xcode instead.
+    # system's default there is Xcode, which waits on its license after every update).
     env:
       DEVELOPER_DIR: /Library/Developer/CommandLineTools
     steps:
@@ -69,7 +67,7 @@ jobs:
             exit 1
           fi
           missing=""
-          for t in git cc perl jq rustup cargo xcodegen idevicesyslog pod; do
+          for t in git cc perl jq curl python3; do
             command -v "$t" > /dev/null || missing="$missing $t"
           done
           if [ -n "$missing" ]; then
@@ -81,170 +79,41 @@ jobs:
           cc=$(cc --version | sed -n 1p)
           perl=$(perl -e 'printf "%vd", $^V')
           jq=$(jq --version)
-          rustup=$(rustup --version 2> /dev/null | sed -n 1p)
-          cargo=$(cargo --version)
           free=$(df -Pk "$HOME" | awk 'NR == 2 { print int($4 / 1048576) }')
-          r="git $git, $cc, perl $perl, $jq, $rustup, $cargo; xcodegen, idevicesyslog and pod found; $free GB free"
+          r="git $git, $cc, perl $perl, $jq; $free GB free"
 
-      # A pending first launch or license opens a password dialog that nobody at the Mac can
-      # answer, so each xcodebuild gets two minutes at most. `or die`: a plain exec that can't
-      # start the tool would end perl with 0, as if the check had passed.
-      - name: Xcode
-        id: xcode
+      # The runner's hooks empty pgbuild's home and the builds' folder before every job, so
+      # nothing an earlier job made or changed reaches this one: no Rust, Node, Java, Android
+      # SDK or tool settings yet, the checkout under the builds' folder in root's
+      # /usr/local/pgpu-runner, and the runner's PATH the system's only.
+      - name: Clean start
         if: ${{ !cancelled() && steps.user.outcome == 'success' }}
-        env:
-          DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
         run: |
           r="failed, see the lines above"
           finish() {
             if [ "$1" = 0 ]; then echo "$r"; else echo "::error::$r"; fi
-            echo "| Xcode | $r |" > "$RUNNER_TEMP/check-2.md"
+            echo "| Clean start | $r |" > "$RUNNER_TEMP/check-2.md"
           }
           trap 'finish $?' EXIT
-          limit() { perl -e 'alarm shift; exec @ARGV or die "cannot run $ARGV[0]: $!\n"' "$@"; }
-          setup="Open Xcode once on the Mac to finish its setup"
-          if [ ! -d "$DEVELOPER_DIR" ]; then
-            r="no Xcode in /Applications"
-            exit 1
-          fi
-          if ! limit 120 xcodebuild -checkFirstLaunchStatus; then
-            r=$setup
-            exit 1
-          fi
-          if ! version=$(limit 120 xcodebuild -version) || ! sdks=$(limit 120 xcodebuild -showsdks); then
-            r="$setup (xcodebuild doesn't run: its license may be waiting)"
-            exit 1
-          fi
-          sdk=$(printf '%s\n' "$sdks" | grep -o 'iphoneos[0-9.]*' | sed -n 1p)
-          if [ -z "$sdk" ]; then
-            r="Xcode has no iOS SDK: add the iOS platform in Xcode → Settings → Components"
-            exit 1
-          fi
-          r="$(printf '%s\n' "$version" | sed -n 1p), SDK $sdk, first launch done"
-
-      # The iPhone build signs from a keychain of its own, made and unlocked in the job, with no
-      # screen to answer a prompt, and Xcode finds the identity through the keychain search list,
-      # never by the keychain's name: the same here, with a throwaway certificate. The keychain
-      # is always deleted and the search list put back, whatever happens.
-      - name: Signing with no screen
-        if: ${{ !cancelled() && steps.user.outcome == 'success' }}
-        run: |
-          r="failed, see the lines above"
-          d="$RUNNER_TEMP/signing-check"
-          kc="$RUNNER_TEMP/signing-check.keychain-db"
-          saved=()
-          restore=""
-          finish() {
-            if [ -n "$restore" ]; then
-              security delete-keychain "$kc" 2> /dev/null || true
-              # ${a[@]+...}: the Mac's bash 3.2 calls an empty array unbound under set -u.
-              security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
-            fi
-            rm -rf "$d"
-            if [ "$1" = 0 ]; then echo "$r"; else echo "::error::$r"; fi
-            echo "| Signing | $r |" > "$RUNNER_TEMP/check-3.md"
-          }
-          trap 'finish $?' EXIT
-          mkdir -p "$d"
-          pw=$(/usr/bin/openssl rand -hex 24)
-          echo "::add-mask::$pw"
-          # macOS's openssl (LibreSSL) has no -addext: the code-signing use comes from a config.
-          cat > "$d/cert.cnf" <<'EOF'
-          [req]
-          distinguished_name = dn
-          x509_extensions = ext
-          prompt = no
-          [dn]
-          CN = PocketGPU Mac check
-          [ext]
-          basicConstraints = critical, CA:FALSE
-          keyUsage = critical, digitalSignature
-          extendedKeyUsage = critical, codeSigning
-          EOF
-          /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 1 -config "$d/cert.cnf" \
-            -keyout "$d/key.pem" -out "$d/cert.pem" 2> "$d/req.log" || { cat "$d/req.log"; exit 1; }
-          P12_PW="$pw" /usr/bin/openssl pkcs12 -export -inkey "$d/key.pem" -in "$d/cert.pem" \
-            -name "PocketGPU Mac check" -out "$d/check.p12" -passout env:P12_PW
-          hash=$(/usr/bin/openssl x509 -in "$d/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
-          # The list as it is, without keychains that no longer exist, as the iPhone build keeps it.
-          while IFS= read -r k; do
-            if [ -e "$k" ]; then saved+=("$k"); fi
-          done < <(security list-keychains -d user | tr -d '"' | sed 's/^ *//')
-          restore=1
-          # The iPhone build's own settings: non-extractable, for codesign only, first in the list.
-          security create-keychain -p "$pw" "$kc"
-          security set-keychain-settings -ut 21600 "$kc"
-          security unlock-keychain -p "$pw" "$kc"
-          security import "$d/check.p12" -k "$kc" -P "$pw" -x -T /usr/bin/codesign > /dev/null
-          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" "$kc" > /dev/null
-          security list-keychains -d user -s "$kc" ${saved[@]+"${saved[@]}"}
-          case "$(security list-keychains -d user)" in
-            *signing-check.keychain-db*) ;;
-            *) r="the keychain search list can't be changed from the runner"; exit 1 ;;
+          case $GITHUB_WORKSPACE in
+            /usr/local/pgpu-runner/work/*) ;;
+            *) r="the checkout isn't in /usr/local/pgpu-runner/work: run install.sh again on the Mac"; exit 1 ;;
           esac
-          cp /usr/bin/true "$d/signed"
-          codesign --force -s "$hash" "$d/signed"
-          codesign --verify "$d/signed"
-          r="codesign found the identity through the search list, in a keychain made in the job, with no prompt"
-
-      # The iPhone build compiles its launch screen with ibtool, which works through the iOS
-      # simulator: a simulator runtime that fits the SDK must be installed and start with nobody
-      # logged in. Only tried once Xcode is ready.
-      - name: Storyboard
-        if: ${{ !cancelled() && steps.xcode.outcome == 'success' }}
-        env:
-          DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
-        run: |
-          r="failed, see the lines above"
-          d="$RUNNER_TEMP/storyboard-check"
-          finish() {
-            rm -rf "$d"
-            if [ "$1" = 0 ]; then echo "$r"; else echo "::error::$r"; fi
-            echo "| Storyboard | $r |" > "$RUNNER_TEMP/check-4.md"
-          }
-          trap 'finish $?' EXIT
-          mkdir -p "$d"
-          # Tauri's own launch screen, as `tauri ios init` writes it.
-          cat > "$d/LaunchScreen.storyboard" <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <document type="com.apple.InterfaceBuilder3.CocoaTouch.Storyboard.XIB" version="3.0" toolsVersion="17150" targetRuntime="iOS.CocoaTouch" propertyAccessControl="none" useAutolayout="YES" useTraitCollections="YES" useSafeAreas="YES" colorMatched="YES" initialViewController="Y6W-OH-hqX">
-              <dependencies>
-                  <plugIn identifier="com.apple.InterfaceBuilder.IBCocoaTouchPlugin" version="17122"/>
-                  <capability name="Safe area layout guides" minToolsVersion="9.0"/>
-                  <capability name="System colors in document resources" minToolsVersion="11.0"/>
-                  <capability name="documents saved in the Xcode 8 format" minToolsVersion="8.0"/>
-              </dependencies>
-              <scenes>
-                  <scene sceneID="s0d-6b-0kx">
-                      <objects>
-                          <viewController id="Y6W-OH-hqX" sceneMemberID="viewController">
-                              <view key="view" contentMode="scaleToFill" id="5EZ-qb-Rvc">
-                                  <rect key="frame" x="0.0" y="0.0" width="414" height="896"/>
-                                  <autoresizingMask key="autoresizingMask" widthSizable="YES" heightSizable="YES"/>
-                                  <viewLayoutGuide key="safeArea" id="vDu-zF-Fre"/>
-                                  <color key="backgroundColor" systemColor="systemBackgroundColor"/>
-                              </view>
-                          </viewController>
-                          <placeholder placeholderIdentifier="IBFirstResponder" id="Ief-a0-LHa" userLabel="First Responder" customClass="UIResponder" sceneMemberID="firstResponder"/>
-                      </objects>
-                  </scene>
-              </scenes>
-              <resources>
-                  <systemColor name="systemBackgroundColor">
-                      <color white="1" alpha="1" colorSpace="custom" customColorSpace="genericGamma22GrayColorSpace"/>
-                  </systemColor>
-              </resources>
-          </document>
-          EOF
-          if ! perl -e 'alarm shift; exec @ARGV or die "cannot run $ARGV[0]: $!\n"' 180 \
-              xcrun ibtool --errors --warnings --output-format human-readable-text \
-              --target-device iphone --minimum-deployment-target 15.0 \
-              --compile "$d/LaunchScreen.storyboardc" "$d/LaunchScreen.storyboard" ||
-              [ ! -d "$d/LaunchScreen.storyboardc" ]; then
-            r="ibtool failed: the iOS simulator runtime that fits the SDK may be missing (Xcode → Settings → Components)"
+          left=""
+          for p in .cargo .rustup .npm .npmrc .gradle .android .gitconfig .config node_modules \
+            Library/Developer Library/Android; do
+            [ ! -e "$HOME/$p" ] || left="$left ~/$p"
+          done
+          [ ! -e "$RUNNER_TOOL_CACHE" ] || [ -z "$(ls -A "$RUNNER_TOOL_CACHE")" ] || left="$left the tool cache"
+          if [ -n "$left" ]; then
+            r="an earlier job's files are still here:$left (the hooks in /usr/local/pgpu-runner/hooks didn't clean up: run install.sh again)"
             exit 1
           fi
-          r="the launch screen compiles"
+          if command -v rustup > /dev/null || command -v cargo > /dev/null || command -v node > /dev/null; then
+            r="Rust or Node is already on the PATH before the job installed it"
+            exit 1
+          fi
+          r="nothing from an earlier job; builds in /usr/local/pgpu-runner/work"
 
       # With `build` on, the agent as release.yml builds it on the Mac: from main, with a crate
       # cache of the job's own that the runner deletes afterwards.
@@ -270,7 +139,7 @@ jobs:
           r="failed, see the lines above"
           finish() {
             if [ "$1" = 0 ]; then echo "$r"; else echo "::error::$r"; fi
-            echo "| Agent build | $r |" > "$RUNNER_TEMP/check-5.md"
+            echo "| Agent build | $r |" > "$RUNNER_TEMP/check-3.md"
           }
           trap 'finish $?' EXIT
           start=$(date +%s)
@@ -288,14 +157,12 @@ jobs:
           row() { [ -f "$RUNNER_TEMP/check-$1.md" ] || echo "| $2 | $3 |" > "$RUNNER_TEMP/check-$1.md"; }
           if [ "$ACCOUNT" = failure ]; then
             no="not tried: the runner isn't the user pgbuild"
-            row 1 Tools "$no"; row 2 Xcode "$no"; row 3 Signing "$no"
-            row 4 Storyboard "$no"; row 5 "Agent build" "$no"
+            row 1 Tools "$no"; row 2 "Clean start" "$no"; row 3 "Agent build" "$no"
           fi
-          row 4 Storyboard "not tried: it needs Xcode ready"
           if [ "$BUILD" = true ]; then
-            row 5 "Agent build" "not tried: the checkout or the Rust toolchain failed"
+            row 3 "Agent build" "not tried: the checkout or the Rust toolchain failed"
           else
-            row 5 "Agent build" "not asked: start the check with build on"
+            row 3 "Agent build" "not asked: start the check with build on"
           fi
           {
             echo "### Mac runner check"
